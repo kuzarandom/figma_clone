@@ -1,0 +1,6 @@
+engine-cpp/build/
+web-app/node_modules/
+web-app/dist/
+web-app/public/engine.js
+web-app/public/engine.wasm
+.DS_Store
