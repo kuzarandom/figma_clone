@@ -89,7 +89,7 @@ function LayerRow({
   const { state, dispatch } = useEditor()
   const node = state.document.nodes[id]
   if (!node) return null
-  const selected = state.selectedId === id
+  const selected = state.selectedIds.includes(id)
 
   return (
     <div>
@@ -106,7 +106,14 @@ function LayerRow({
           onDrop(id, event)
           draggingId.current = null
         }}
-        onClick={() => dispatch({ type: 'select', id })}
+        onClick={(event) => {
+          const ids = event.shiftKey
+            ? state.selectedIds.includes(id)
+              ? state.selectedIds.filter((selectedId) => selectedId !== id)
+              : [...state.selectedIds, id]
+            : [id]
+          dispatch({ type: 'select', ids })
+        }}
       >
         <button
           type="button"
@@ -118,6 +125,17 @@ function LayerRow({
           }}
         >
           {node.visible ? '●' : '○'}
+        </button>
+        <button
+          type="button"
+          aria-label={node.locked ? 'Unlock layer' : 'Lock layer'}
+          className={`h-7 w-6 shrink-0 text-[10px] ${node.locked ? 'text-[#0d99ff]' : 'text-zinc-500'}`}
+          onClick={(event) => {
+            event.stopPropagation()
+            dispatch({ type: 'patch', id, patch: { locked: !node.locked }, record: true })
+          }}
+        >
+          {node.locked ? '▣' : '□'}
         </button>
         {renamingId === id ? (
           <input

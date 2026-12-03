@@ -25,6 +25,7 @@ export interface SceneNode {
   strokeWidth: number
   opacity: number
   visible: boolean
+  locked: boolean
   text: string
   fontSize: number
   fontWeight: FontWeight
@@ -50,3 +51,18 @@ export interface Point {
 export type NodePatch = Partial<
   Omit<SceneNode, 'id' | 'type' | 'parentId' | 'childIds'>
 >
+
+export type AlignMode =
+  | 'left'
+  | 'center'
+  | 'right'
+  | 'top'
+  | 'middle'
+  | 'bottom'
+  | 'distribute-h'
+  | 'distribute-v'
+
+export interface NodeClipboard {
+  nodes: Record<string, SceneNode>
+  rootIds: string[]
+}

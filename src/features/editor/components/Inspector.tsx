@@ -1,19 +1,39 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { useEditor } from '../EditorProvider'
-import type { NodePatch, SceneNode, TextAlign } from '../types'
+import type { AlignMode, NodePatch, SceneNode, TextAlign } from '../types'
 
 export function Inspector() {
   const { state, dispatch } = useEditor()
-  const node = state.selectedId ? state.document.nodes[state.selectedId] : null
+  const node = state.selectedIds.length === 1 ? state.document.nodes[state.selectedIds[0]] : null
 
   return (
     <aside className="flex w-72 shrink-0 flex-col border-l border-white/10 bg-[#2c2c2c]">
       <div className="border-b border-white/10 px-3 py-2 text-[11px] font-semibold tracking-wide text-zinc-400">
         PROPERTIES
       </div>
-      {node ? (
+      {state.selectedIds.length > 1 ? (
+        <div className="min-h-0 flex-1 overflow-auto px-3 py-3">
+          <p className="mb-3 text-sm text-white">{state.selectedIds.length} layers selected</p>
+          <Section title="Align">
+            <div className="grid grid-cols-3 gap-1">
+              {ALIGN_ACTIONS.map((action) => (
+                <button
+                  key={action.mode}
+                  type="button"
+                  className="h-8 rounded-md bg-white/5 text-[11px] text-zinc-200 hover:bg-white/10"
+                  onClick={() => dispatch({ type: 'align', mode: action.mode })}
+                >
+                  {action.label}
+                </button>
+              ))}
+            </div>
+          </Section>
+        </div>
+      ) : node ? (
         <div className="min-h-0 flex-1 overflow-auto px-3 py-3">
           <p className="mb-3 truncate text-sm text-white">{node.name}</p>
+          {node.locked && <p className="mb-3 text-xs text-zinc-400">This layer is locked. Unlock it from the layers panel.</p>}
+          <fieldset disabled={node.locked} className="min-w-0 border-0 p-0 disabled:opacity-50">
           <Section title="Position">
             <div className="grid grid-cols-2 gap-2">
               <NumberField label="X" value={node.x} onCommit={(x) => commit(dispatch, node, { x })} />
@@ -117,6 +137,7 @@ export function Inspector() {
               </div>
             </Section>
           )}
+          </fieldset>
         </div>
       ) : (
         <p className="px-3 py-6 text-xs leading-5 text-zinc-500">Select a layer to edit position, color, and type.</p>
@@ -124,6 +145,17 @@ export function Inspector() {
     </aside>
   )
 }
+
+const ALIGN_ACTIONS: { mode: AlignMode; label: string }[] = [
+  { mode: 'left', label: 'Left' },
+  { mode: 'center', label: 'Center' },
+  { mode: 'right', label: 'Right' },
+  { mode: 'top', label: 'Top' },
+  { mode: 'middle', label: 'Middle' },
+  { mode: 'bottom', label: 'Bottom' },
+  { mode: 'distribute-h', label: 'Space H' },
+  { mode: 'distribute-v', label: 'Space V' },
+]
 
 function commit(
   dispatch: ReturnType<typeof useEditor>['dispatch'],

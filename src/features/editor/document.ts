@@ -1,5 +1,5 @@
-import { originInWorld, worldPointToParentLocal } from './geometry'
-import type { EditorDocument, NodePatch, NodeType, SceneNode } from './types'
+import { nodeWorldBounds, originInWorld, parentLocalDelta, unionBounds, worldPointToParentLocal } from './geometry'
+import type { AlignMode, EditorDocument, NodeClipboard, NodePatch, NodeType, SceneNode } from './types'
 
 const LABELS: Record<NodeType, string> = {
   frame: 'Frame',
@@ -57,6 +57,7 @@ export function makeNode(
     strokeWidth: fields.strokeWidth ?? (type === 'frame' ? 1 : 0),
     opacity: fields.opacity ?? 1,
     visible: fields.visible ?? true,
+    locked: fields.locked ?? false,
     text: fields.text ?? (type === 'text' ? 'Text' : ''),
     fontSize: fields.fontSize ?? (type === 'text' ? 16 : 16),
     fontWeight: fields.fontWeight ?? 400,
@@ -148,6 +149,188 @@ export function reparentNode(
     rootIds.splice(at, 0, id)
   }
 
+  return { nodes, rootIds }
+}
+
+export function topLevelIds(doc: EditorDocument, ids: string[]): string[] {
+  return ids.filter((id) => {
+    const node = doc.nodes[id]
+    if (!node || node.locked) return false
+    let parent = node.parentId
+    while (parent) {
+      if (ids.includes(parent)) return false
+      parent = doc.nodes[parent]?.parentId ?? null
+    }
+    return true
+  })
+}
+
+export function alignNodes(doc: EditorDocument, ids: string[], mode: AlignMode): EditorDocument {
+  const roots = topLevelIds(doc, ids)
+  const minimum = mode === 'distribute-h' || mode === 'distribute-v' ? 3 : 2
+  if (roots.length < minimum) return doc
+  const boxes = roots.map((id) => ({ id, bounds: nodeWorldBounds(doc.nodes[id], doc.nodes) }))
+  const union = unionBounds(boxes.map((box) => box.bounds))
+  if (!union) return doc
+  const deltas = new Map<string, { x: number; y: number }>()
+
+  if (mode === 'distribute-h' || mode === 'distribute-v') {
+    const horizontal = mode === 'distribute-h'
+    const sorted = [...boxes].sort((a, b) =>
+      horizontal ? a.bounds.x - b.bounds.x : a.bounds.y - b.bounds.y,
+    )
+    const first = sorted[0]
+    const last = sorted[sorted.length - 1]
+    const span = horizontal
+      ? last.bounds.x + last.bounds.width - first.bounds.x
+      : last.bounds.y + last.bounds.height - first.bounds.y
+    const total = sorted.reduce((sum, box) => sum + (horizontal ? box.bounds.width : box.bounds.height), 0)
+    const gap = (span - total) / (sorted.length - 1)
+    let cursor = horizontal ? first.bounds.x : first.bounds.y
+    for (const box of sorted) {
+      const delta = cursor - (horizontal ? box.bounds.x : box.bounds.y)
+      deltas.set(box.id, horizontal ? { x: delta, y: 0 } : { x: 0, y: delta })
+      cursor += (horizontal ? box.bounds.width : box.bounds.height) + gap
+    }
+  } else {
+    for (const box of boxes) {
+      const dx =
+        mode === 'left' ? union.x - box.bounds.x : mode === 'center' ? union.x + union.width / 2 - (box.bounds.x + box.bounds.width / 2) : mode === 'right' ? union.x + union.width - (box.bounds.x + box.bounds.width) : 0
+      const dy =
+        mode === 'top' ? union.y - box.bounds.y : mode === 'middle' ? union.y + union.height / 2 - (box.bounds.y + box.bounds.height / 2) : mode === 'bottom' ? union.y + union.height - (box.bounds.y + box.bounds.height) : 0
+      deltas.set(box.id, { x: dx, y: dy })
+    }
+  }
+
+  let next = doc
+  for (const [id, delta] of deltas) {
+    next = translateByWorld(next, id, delta.x, delta.y)
+  }
+  return next
+}
+
+export function nudgeNodes(doc: EditorDocument, ids: string[], worldDx: number, worldDy: number): EditorDocument {
+  let next = doc
+  for (const id of topLevelIds(doc, ids)) next = translateByWorld(next, id, worldDx, worldDy)
+  return next
+}
+
+function translateByWorld(doc: EditorDocument, id: string, worldDx: number, worldDy: number): EditorDocument {
+  const node = doc.nodes[id]
+  if (!node || (worldDx === 0 && worldDy === 0)) return doc
+  const local = parentLocalDelta(node.parentId, { x: 0, y: 0 }, { x: worldDx, y: worldDy }, doc.nodes)
+  return patchNode(doc, id, { x: node.x + local.x, y: node.y + local.y })
+}
+
+export function duplicateNodes(
+  doc: EditorDocument,
+  ids: string[],
+  createId: () => string,
+  offset = 16,
+): { document: EditorDocument; ids: string[] } {
+  const roots = topLevelIds(doc, ids)
+  let next = doc
+  const created: string[] = []
+  for (const id of roots) {
+    const parentId = next.nodes[id]?.parentId ?? null
+    const cloned = cloneTree(next.nodes, id, createId, parentId)
+    const root = cloned.nodes[cloned.rootId]
+    cloned.nodes[cloned.rootId] = {
+      ...root,
+      x: root.x + offset,
+      y: root.y + offset,
+      name: nextName(next, root.type),
+    }
+    const siblings = parentId ? next.nodes[parentId].childIds : next.rootIds
+    const index = siblings.indexOf(id) + 1
+    next = insertTree(next, cloned, parentId, index)
+    created.push(cloned.rootId)
+  }
+  return { document: next, ids: created }
+}
+
+export function copySelection(doc: EditorDocument, ids: string[]): NodeClipboard | null {
+  const roots = topLevelIds(doc, ids)
+  if (roots.length === 0) return null
+  const nodes: Record<string, SceneNode> = {}
+  const collect = (id: string) => {
+    nodes[id] = doc.nodes[id]
+    for (const childId of doc.nodes[id].childIds) collect(childId)
+  }
+  roots.forEach(collect)
+  return { nodes, rootIds: roots }
+}
+
+export function pasteClipboard(
+  doc: EditorDocument,
+  clipboard: NodeClipboard,
+  createId: () => string,
+  fallbackParent: string | null,
+  offset: number,
+): { document: EditorDocument; ids: string[] } {
+  let next = doc
+  const created: string[] = []
+  for (const rootId of clipboard.rootIds) {
+    const original = clipboard.nodes[rootId]
+    if (!original) continue
+    const parentId = original.parentId && next.nodes[original.parentId] ? original.parentId : fallbackParent
+    const cloned = cloneTree(clipboard.nodes, rootId, createId, parentId)
+    const root = cloned.nodes[cloned.rootId]
+    cloned.nodes[cloned.rootId] = {
+      ...root,
+      x: original.x + offset,
+      y: original.y + offset,
+      name: nextName(next, original.type),
+    }
+    next = insertTree(next, cloned, parentId, null)
+    created.push(cloned.rootId)
+  }
+  return { document: next, ids: created }
+}
+
+function cloneTree(
+  source: Record<string, SceneNode>,
+  id: string,
+  createId: () => string,
+  parentId: string | null,
+): { nodes: Record<string, SceneNode>; rootId: string } {
+  const map = new Map<string, string>()
+  const visit = (nodeId: string) => {
+    map.set(nodeId, createId())
+    for (const childId of source[nodeId]?.childIds ?? []) visit(childId)
+  }
+  visit(id)
+  const nodes: Record<string, SceneNode> = {}
+  for (const [oldId, newId] of map) {
+    const node = source[oldId]
+    nodes[newId] = {
+      ...node,
+      id: newId,
+      parentId: oldId === id ? parentId : (map.get(node.parentId ?? '') ?? null),
+      childIds: node.childIds.map((childId) => map.get(childId) ?? childId),
+    }
+  }
+  return { nodes, rootId: map.get(id) ?? id }
+}
+
+function insertTree(
+  doc: EditorDocument,
+  tree: { nodes: Record<string, SceneNode>; rootId: string },
+  parentId: string | null,
+  index: number | null,
+): EditorDocument {
+  const nodes = { ...doc.nodes, ...tree.nodes }
+  if (parentId && nodes[parentId]) {
+    const parent = nodes[parentId]
+    const childIds = [...parent.childIds]
+    const at = index === null ? childIds.length : Math.max(0, Math.min(index, childIds.length))
+    childIds.splice(at, 0, tree.rootId)
+    nodes[parentId] = { ...parent, childIds }
+    return { nodes, rootIds: doc.rootIds }
+  }
+  const rootIds = [...doc.rootIds]
+  const at = index === null ? rootIds.length : Math.max(0, Math.min(index, rootIds.length))
+  rootIds.splice(at, 0, tree.rootId)
   return { nodes, rootIds }
 }
 

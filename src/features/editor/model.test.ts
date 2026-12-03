@@ -1,13 +1,16 @@
 import { describe, expect, it } from 'vitest'
-import { deleteNode, makeNode, reparentNode } from './document'
+import { alignNodes, deleteNode, duplicateNodes, makeNode, reparentNode } from './document'
 import {
   containsWorldPoint,
   hitTest,
+  hitTestInScope,
   localToWorld,
   resizeNode,
+  snapBounds,
   wheelIntent,
   worldToLocal,
 } from './geometry'
+import { readDocument } from './storage'
 import { createStarterDocument } from './starter'
 import type { EditorDocument, SceneNode } from './types'
 
@@ -91,6 +94,74 @@ describe('document edits', () => {
     expect(doc.nodes['frame-desktop']).toBeUndefined()
     expect(doc.nodes.nav).toBeUndefined()
     expect(doc.nodes['frame-mobile']).toBeDefined()
+  })
+
+  it('aligns layers to the left edge of the selection', () => {
+    const empty: EditorDocument = { nodes: {}, rootIds: [] }
+    const left = makeNode(empty, 'rectangle', {
+      id: 'left',
+      parentId: null,
+      x: 0,
+      y: 0,
+      width: 40,
+      height: 20,
+    })
+    const right = makeNode(empty, 'rectangle', {
+      id: 'right',
+      parentId: null,
+      x: 80,
+      y: 30,
+      width: 20,
+      height: 20,
+    })
+    const aligned = alignNodes(docOf([left, right], ['left', 'right']), ['left', 'right'], 'left')
+    expect(aligned.nodes.right?.x).toBeCloseTo(0)
+    expect(aligned.nodes.left?.x).toBeCloseTo(0)
+  })
+
+  it('duplicates a layer with a new id and an offset', () => {
+    let next = 0
+    const empty: EditorDocument = { nodes: {}, rootIds: [] }
+    const box = makeNode(empty, 'rectangle', {
+      id: 'box',
+      parentId: null,
+      x: 10,
+      y: 12,
+      width: 40,
+      height: 20,
+    })
+    const copy = duplicateNodes(docOf([box], ['box']), ['box'], () => `copy-${next++}`)
+    expect(copy.ids).toEqual(['copy-0'])
+    expect(copy.document.nodes['copy-0']?.x).toBe(26)
+    expect(copy.document.nodes.box).toBeDefined()
+  })
+
+  it('locks the aspect ratio while resizing from the east edge', () => {
+    const resized = resizeNode({ x: 10, y: 20, width: 100, height: 50, rotation: 0 }, 'e', 50, 0, true)
+    expect(resized.width).toBeCloseTo(150)
+    expect(resized.height).toBeCloseTo(75)
+    expect(resized.y).toBeCloseTo(7.5)
+  })
+
+  it('selects the frame in the current scope instead of a nested layer', () => {
+    const doc = createStarterDocument()
+    expect(hitTestInScope(doc, { x: 60, y: 150 }, null)).toBe('frame-desktop')
+    expect(hitTestInScope(doc, { x: 60, y: 150 }, 'frame-desktop')).toBe('hero-title')
+  })
+
+  it('snaps a box to a nearby edge', () => {
+    const snap = snapBounds({ x: 48, y: 0, width: 20, height: 20 }, [{ x: 50, y: 0, width: 20, height: 20 }], 5)
+    expect(snap.dx).toBeCloseTo(2)
+    expect(snap.guides[0]).toMatchObject({ axis: 'x', position: 50 })
+  })
+
+  it('reads an exported project that has no lock flag', () => {
+    const doc = createStarterDocument()
+    const raw = JSON.parse(JSON.stringify(doc)) as EditorDocument
+    for (const node of Object.values(raw.nodes)) delete (node as Partial<typeof node>).locked
+    const loaded = readDocument(JSON.stringify(raw))
+    expect(loaded?.nodes['frame-desktop']?.locked).toBe(false)
+    expect(loaded?.rootIds).toContain('frame-mobile')
   })
 
   it('keeps a layer in place when it moves to the root', () => {

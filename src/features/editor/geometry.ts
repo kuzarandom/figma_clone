@@ -139,6 +139,7 @@ export function resizeNode(
   handle: Handle,
   localDx: number,
   localDy: number,
+  aspect = false,
 ): Pick<SceneNode, 'x' | 'y' | 'width' | 'height'> {
   let { x, y } = start
   let width = start.width
@@ -149,6 +150,22 @@ export function resizeNode(
   const shift = (alongX: number, alongY: number) => {
     x += alongX * cos - alongY * sin
     y += alongX * sin + alongY * cos
+  }
+  const ratio = start.height === 0 ? 1 : start.width / start.height
+  const changesX = handle.includes('e') || handle.includes('w')
+  const changesY = handle.includes('n') || handle.includes('s')
+  if (aspect && changesX && changesY) {
+    const widthDelta = handle.includes('w') ? -localDx : localDx
+    const heightDelta = handle.includes('n') ? -localDy : localDy
+    const nextWidth = Math.max(MIN_SIZE, start.width + widthDelta)
+    const nextHeight = Math.max(MIN_SIZE, start.height + heightDelta)
+    if (Math.abs(nextWidth - start.width) / start.width >= Math.abs(nextHeight - start.height) / start.height) {
+      const lockedHeight = Math.max(MIN_SIZE, nextWidth / ratio)
+      localDy = handle.includes('n') ? start.height - lockedHeight : lockedHeight - start.height
+    } else {
+      const lockedWidth = Math.max(MIN_SIZE, nextHeight * ratio)
+      localDx = handle.includes('w') ? start.width - lockedWidth : lockedWidth - start.width
+    }
   }
 
   if (handle === 'e' || handle === 'ne' || handle === 'se') {
@@ -166,6 +183,17 @@ export function resizeNode(
     const next = Math.max(MIN_SIZE, start.height - localDy)
     shift(0, start.height - next)
     height = next
+  }
+
+  if (aspect && changesX && !changesY) {
+    const targetHeight = Math.max(MIN_SIZE, width / ratio)
+    shift(0, -(targetHeight - height) / 2)
+    height = targetHeight
+  }
+  if (aspect && changesY && !changesX) {
+    const targetWidth = Math.max(MIN_SIZE, height * ratio)
+    shift(-(targetWidth - width) / 2, 0)
+    width = targetWidth
   }
 
   return { x, y, width, height }
@@ -205,7 +233,7 @@ export function hitTest(doc: EditorDocument, world: Point): string | null {
   const order = paintOrder(doc)
   for (let index = order.length - 1; index >= 0; index -= 1) {
     const node = order[index]
-    if (!isNodeVisible(node, doc.nodes)) continue
+    if (!isNodeVisible(node, doc.nodes) || node.locked) continue
     if (containsWorldPoint(node, world, doc.nodes)) return node.id
   }
   return null
@@ -215,7 +243,7 @@ export function deepestFrameAt(doc: EditorDocument, world: Point): string | null
   const order = paintOrder(doc)
   for (let index = order.length - 1; index >= 0; index -= 1) {
     const node = order[index]
-    if (node.type !== 'frame' || !isNodeVisible(node, doc.nodes)) continue
+    if (node.type !== 'frame' || node.locked || !isNodeVisible(node, doc.nodes)) continue
     if (containsWorldPoint(node, world, doc.nodes)) return node.id
   }
   return null
@@ -260,6 +288,118 @@ export function documentBounds(doc: EditorDocument): Bounds | null {
   }
   if (!Number.isFinite(minX)) return null
   return { x: minX, y: minY, width: Math.max(1, maxX - minX), height: Math.max(1, maxY - minY) }
+}
+
+export function nodeWorldBounds(node: SceneNode, nodes: Record<string, SceneNode>): Bounds {
+  const corners = [
+    { x: 0, y: 0 },
+    { x: node.width, y: 0 },
+    { x: node.width, y: node.height },
+    { x: 0, y: node.height },
+  ]
+  let minX = Infinity
+  let minY = Infinity
+  let maxX = -Infinity
+  let maxY = -Infinity
+  for (const corner of corners) {
+    const world = localToWorld(node.id, corner, nodes)
+    minX = Math.min(minX, world.x)
+    minY = Math.min(minY, world.y)
+    maxX = Math.max(maxX, world.x)
+    maxY = Math.max(maxY, world.y)
+  }
+  return { x: minX, y: minY, width: Math.max(1, maxX - minX), height: Math.max(1, maxY - minY) }
+}
+
+export function unionBounds(boxes: Bounds[]): Bounds | null {
+  if (boxes.length === 0) return null
+  const minX = Math.min(...boxes.map((box) => box.x))
+  const minY = Math.min(...boxes.map((box) => box.y))
+  const maxX = Math.max(...boxes.map((box) => box.x + box.width))
+  const maxY = Math.max(...boxes.map((box) => box.y + box.height))
+  return { x: minX, y: minY, width: maxX - minX, height: maxY - minY }
+}
+
+export function intersects(a: Bounds, b: Bounds): boolean {
+  return a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
+}
+
+export interface Guide {
+  axis: 'x' | 'y'
+  position: number
+}
+
+export function snapBounds(
+  proposed: Bounds,
+  others: Bounds[],
+  threshold: number,
+): { dx: number; dy: number; guides: Guide[] } {
+  let bestX = Infinity
+  let bestY = Infinity
+  let dx = 0
+  let dy = 0
+  let guideX: number | null = null
+  let guideY: number | null = null
+  const xs = [proposed.x, proposed.x + proposed.width / 2, proposed.x + proposed.width]
+  const ys = [proposed.y, proposed.y + proposed.height / 2, proposed.y + proposed.height]
+
+  for (const other of others) {
+    const otherXs = [other.x, other.x + other.width / 2, other.x + other.width]
+    const otherYs = [other.y, other.y + other.height / 2, other.y + other.height]
+    for (const anchor of xs) {
+      for (const target of otherXs) {
+        const distance = Math.abs(target - anchor)
+        if (distance <= threshold && distance < bestX) {
+          bestX = distance
+          dx = target - anchor
+          guideX = target
+        }
+      }
+    }
+    for (const anchor of ys) {
+      for (const target of otherYs) {
+        const distance = Math.abs(target - anchor)
+        if (distance <= threshold && distance < bestY) {
+          bestY = distance
+          dy = target - anchor
+          guideY = target
+        }
+      }
+    }
+  }
+
+  const guides: Guide[] = []
+  if (guideX !== null) guides.push({ axis: 'x', position: guideX })
+  if (guideY !== null) guides.push({ axis: 'y', position: guideY })
+  return { dx: guideX === null ? 0 : dx, dy: guideY === null ? 0 : dy, guides }
+}
+
+function subtreeContains(node: SceneNode, world: Point, nodes: Record<string, SceneNode>): boolean {
+  if (containsWorldPoint(node, world, nodes)) return true
+  for (const childId of node.childIds) {
+    const child = nodes[childId]
+    if (child?.visible && subtreeContains(child, world, nodes)) return true
+  }
+  return false
+}
+
+export function hitTestInScope(doc: EditorDocument, world: Point, scopeId: string | null): string | null {
+  const ids = scopeId ? (doc.nodes[scopeId]?.childIds ?? []) : doc.rootIds
+  for (let index = ids.length - 1; index >= 0; index -= 1) {
+    const node = doc.nodes[ids[index]]
+    if (!node || node.locked || !isNodeVisible(node, doc.nodes)) continue
+    if (subtreeContains(node, world, doc.nodes)) return node.id
+  }
+  return null
+}
+
+export function nodesIntersectingScope(doc: EditorDocument, scopeId: string | null, rect: Bounds): string[] {
+  const ids = scopeId ? (doc.nodes[scopeId]?.childIds ?? []) : doc.rootIds
+  return ids.filter((id) => {
+    const node = doc.nodes[id]
+    if (!node || node.locked || !isNodeVisible(node, doc.nodes)) return false
+    return intersects(nodeWorldBounds(node, doc.nodes), rect)
+  })
 }
 
 export function cameraToFit(bounds: Bounds, viewWidth: number, viewHeight: number): Camera {

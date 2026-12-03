@@ -1,18 +1,27 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
-import { defaultSize, insertNode, makeNode, patchNode } from '../document'
+import { defaultSize, insertNode, makeNode, patchNode, topLevelIds } from '../document'
 import { useEditor } from '../EditorProvider'
 import {
   cameraToFit,
+  containsWorldPoint,
   deepestFrameAt,
   documentBounds,
+  hitTestInScope,
+  isDescendant,
   nextZoom,
+  nodesIntersectingScope,
+  nodeWorldBounds,
   parentLocalDelta,
   resizeNode,
   screenToWorld,
+  snapBounds,
   toNodeLocalDelta,
+  unionBounds,
   wheelIntent,
   worldToLocal,
   zoomAt,
+  type Bounds,
+  type Guide,
 } from '../geometry'
 import type { EditorDocument, Handle, Point, SceneNode } from '../types'
 import { ZoomControls } from './ZoomControls'
@@ -32,11 +41,18 @@ type Gesture =
   | { kind: 'pan'; x: number; y: number }
   | {
       kind: 'move'
-      id: string
+      ids: string[]
+      origins: Record<string, { x: number; y: number; parentId: string | null }>
       before: EditorDocument
       startWorld: Point
-      originX: number
-      originY: number
+    }
+  | {
+      kind: 'marquee'
+      startWorld: Point
+      additive: boolean
+      baseIds: string[]
+      exitScope: boolean
+      rect: Bounds | null
     }
   | {
       kind: 'resize'
@@ -65,6 +81,8 @@ export function CanvasViewport() {
   const editBefore = useRef<EditorDocument | null>(null)
   const [space, setSpace] = useState(false)
   const [editingId, setEditingId] = useState<string | null>(null)
+  const [guides, setGuides] = useState<Guide[]>([])
+  const [marquee, setMarquee] = useState<Bounds | null>(null)
   stateRef.current = state
   cameraRef.current = state.camera
 
@@ -129,8 +147,20 @@ export function CanvasViewport() {
     if (event.button !== 0) return
     const tool = stateRef.current.tool
     if (tool === 'select') {
-      dispatch({ type: 'select', id: null })
+      const world = pointerWorld(event)
+      const scopeId = stateRef.current.scopeId
+      const scopeNode = scopeId ? stateRef.current.document.nodes[scopeId] : null
+      const inside = scopeNode ? containsWorldPoint(scopeNode, world, stateRef.current.document.nodes) : true
+      gestureRef.current = {
+        kind: 'marquee',
+        startWorld: world,
+        additive: event.shiftKey,
+        baseIds: event.shiftKey ? stateRef.current.selectedIds : [],
+        exitScope: Boolean(scopeId && !inside),
+        rect: null,
+      }
       setEditingId(null)
+      event.currentTarget.setPointerCapture(event.pointerId)
       return
     }
     gestureRef.current = {
@@ -162,16 +192,22 @@ export function CanvasViewport() {
     }
 
     const world = pointerWorld(event)
+    if (gesture.kind === 'marquee') {
+      const rect = {
+        x: Math.min(gesture.startWorld.x, world.x),
+        y: Math.min(gesture.startWorld.y, world.y),
+        width: Math.abs(world.x - gesture.startWorld.x),
+        height: Math.abs(world.y - gesture.startWorld.y),
+      }
+      if (rect.width < 3 && rect.height < 3) return
+      gesture.rect = rect
+      setMarquee(rect)
+      return
+    }
     if (gesture.kind === 'move') {
-      const node = gesture.before.nodes[gesture.id]
-      const delta = parentLocalDelta(node.parentId, gesture.startWorld, world, gesture.before.nodes)
-      dispatch({
-        type: 'apply-doc',
-        document: patchNode(gesture.before, gesture.id, {
-          x: gesture.originX + delta.x,
-          y: gesture.originY + delta.y,
-        }),
-      })
+      const moved = moveSelection(gesture, world, cameraRef.current.zoom)
+      setGuides(moved.guides)
+      dispatch({ type: 'apply-doc', document: moved.document })
       return
     }
     if (gesture.kind === 'resize') {
@@ -184,7 +220,11 @@ export function CanvasViewport() {
       const local = toNodeLocalDelta(gesture.startNode.rotation, delta.x, delta.y)
       dispatch({
         type: 'apply-doc',
-        document: patchNode(gesture.before, gesture.id, resizeNode(gesture.startNode, gesture.handle, local.x, local.y)),
+        document: patchNode(
+          gesture.before,
+          gesture.id,
+          resizeNode(gesture.startNode, gesture.handle, local.x, local.y, event.shiftKey),
+        ),
       })
       return
     }
@@ -219,7 +259,20 @@ export function CanvasViewport() {
   const onPointerUp = () => {
     const gesture = gestureRef.current
     gestureRef.current = null
+    setGuides([])
+    setMarquee(null)
     if (!gesture || gesture.kind === 'pan') return
+    if (gesture.kind === 'marquee') {
+      if (!gesture.rect) {
+        if (!gesture.additive) dispatch({ type: 'select', ids: [] })
+        if (gesture.exitScope) dispatch({ type: 'scope', id: null })
+        return
+      }
+      const hits = nodesIntersectingScope(stateRef.current.document, stateRef.current.scopeId, gesture.rect)
+      const ids = gesture.additive ? [...new Set([...gesture.baseIds, ...hits])] : hits
+      dispatch({ type: 'select', ids })
+      return
+    }
     if (gesture.kind === 'move' || gesture.kind === 'resize') {
       dispatch({ type: 'commit', before: gesture.before })
       return
@@ -259,7 +312,7 @@ export function CanvasViewport() {
       }
     }
     dispatch({ type: 'apply-doc', document: doc })
-    dispatch({ type: 'select', id })
+    dispatch({ type: 'select', ids: [id] })
     dispatch({ type: 'commit', before: gesture.before })
     if (type === 'text' && clicked) {
       editBefore.current = doc
@@ -330,18 +383,37 @@ export function CanvasViewport() {
               zoom={state.camera.zoom}
               editingId={editingId}
               onNodePointerDown={(target, event) => {
-                if (event.button !== 0) return
-                dispatch({ type: 'select', id: target.id })
+                if (event.button !== 0 || target.locked) return
+                const current = stateRef.current.selectedIds
+                const next = event.shiftKey
+                  ? current.includes(target.id)
+                    ? current.filter((id) => id !== target.id)
+                    : [...current, target.id]
+                  : current.includes(target.id)
+                    ? current
+                    : [target.id]
+                dispatch({ type: 'select', ids: next })
                 if (editingId && editingId !== target.id) setEditingId(null)
+                if (!next.includes(target.id)) return
+                const ids = topLevelIds(stateRef.current.document, next)
                 gestureRef.current = {
                   kind: 'move',
-                  id: target.id,
+                  ids,
+                  origins: Object.fromEntries(
+                    ids.map((id) => {
+                      const node = stateRef.current.document.nodes[id]
+                      return [id, { x: node.x, y: node.y, parentId: node.parentId }]
+                    }),
+                  ),
                   before: stateRef.current.document,
                   startWorld: pointerWorld(event),
-                  originX: target.x,
-                  originY: target.y,
                 }
                 viewportRef.current?.setPointerCapture(event.pointerId)
+              }}
+              onDrill={(target, event) => {
+                const child = hitTestInScope(stateRef.current.document, pointerWorld(event), target.id)
+                dispatch({ type: 'scope', id: target.id })
+                dispatch({ type: 'select', ids: child ? [child] : [] })
               }}
               onResizeStart={(target, handle, event) => {
                 gestureRef.current = {
@@ -364,9 +436,108 @@ export function CanvasViewport() {
             />
           )
         })}
+        {guides.map((guide) => (
+            <div
+              key={`${guide.axis}-${guide.position}`}
+              style={{
+                position: 'absolute',
+                left: guide.axis === 'x' ? guide.position : -20000,
+                top: guide.axis === 'y' ? guide.position : -20000,
+                width: guide.axis === 'x' ? 1 / state.camera.zoom : 40000,
+                height: guide.axis === 'y' ? 1 / state.camera.zoom : 40000,
+                background: '#f24822',
+                pointerEvents: 'none',
+              }}
+            />
+          ))}
+          {marquee && (
+            <div
+              style={{
+                position: 'absolute',
+                left: marquee.x,
+                top: marquee.y,
+                width: marquee.width,
+                height: marquee.height,
+                border: `${1 / state.camera.zoom}px solid #0d99ff`,
+                background: 'rgba(13, 153, 255, 0.15)',
+                pointerEvents: 'none',
+              }}
+            />
+          )}
       </div>
+      <ScopeBreadcrumb />
       <ZoomControls zoom={state.camera.zoom} onZoomIn={() => zoomBy(1.1)} onZoomOut={() => zoomBy(1 / 1.1)} onFit={fit} />
     </section>
+  )
+}
+
+function moveSelection(
+  gesture: Extract<Gesture, { kind: 'move' }>,
+  world: Point,
+  zoom: number,
+): { document: EditorDocument; guides: Guide[] } {
+  let dx = world.x - gesture.startWorld.x
+  let dy = world.y - gesture.startWorld.y
+  const boxes = gesture.ids.map((id) => {
+    const bounds = nodeWorldBounds(gesture.before.nodes[id], gesture.before.nodes)
+    return { ...bounds, x: bounds.x + dx, y: bounds.y + dy }
+  })
+  const proposed = unionBounds(boxes)
+  const moved = new Set(gesture.ids)
+  const others = Object.values(gesture.before.nodes)
+    .filter((node) => {
+      if (!node.visible || node.locked || moved.has(node.id)) return false
+      return !gesture.ids.some((id) => isDescendant(gesture.before, node.id, id))
+    })
+    .map((node) => nodeWorldBounds(node, gesture.before.nodes))
+  const snap = proposed ? snapBounds(proposed, others, 5 / zoom) : { dx: 0, dy: 0, guides: [] }
+  dx += snap.dx
+  dy += snap.dy
+  const target = { x: gesture.startWorld.x + dx, y: gesture.startWorld.y + dy }
+  let document = gesture.before
+  for (const id of gesture.ids) {
+    const origin = gesture.origins[id]
+    const local = parentLocalDelta(origin.parentId, gesture.startWorld, target, gesture.before.nodes)
+    document = patchNode(document, id, { x: origin.x + local.x, y: origin.y + local.y })
+  }
+  return { document, guides: snap.guides }
+}
+
+function ScopeBreadcrumb() {
+  const { state, dispatch } = useEditor()
+  if (!state.scopeId) return null
+  const crumbs: { id: string | null; name: string }[] = [{ id: null, name: 'Page' }]
+  const chain: { id: string; name: string }[] = []
+  let current: string | null = state.scopeId
+  while (current) {
+    const node: SceneNode | undefined = state.document.nodes[current]
+    if (!node) break
+    chain.unshift({ id: node.id, name: node.name })
+    current = node.parentId
+  }
+  crumbs.push(...chain)
+
+  return (
+    <div
+      className="absolute top-2 left-2 z-10 flex items-center gap-1 rounded-md bg-[#2c2c2c]/95 px-2 py-1 text-xs text-zinc-300"
+      onPointerDown={(event) => event.stopPropagation()}
+    >
+      {crumbs.map((crumb, index) => (
+        <span key={crumb.id ?? 'page'} className="flex items-center gap-1">
+          {index > 0 && <span className="text-zinc-600">/</span>}
+          <button
+            type="button"
+            className={crumb.id === state.scopeId ? 'text-white' : 'hover:text-white'}
+            onClick={() => {
+              dispatch({ type: 'scope', id: crumb.id })
+              dispatch({ type: 'select', ids: [] })
+            }}
+          >
+            {crumb.name}
+          </button>
+        </span>
+      ))}
+    </div>
   )
 }
 
@@ -380,6 +551,7 @@ function SceneNodeView({
   editingId,
   onNodePointerDown,
   onResizeStart,
+  onDrill,
   onEditText,
   onTextChange,
   onTextBlur,
@@ -389,13 +561,15 @@ function SceneNodeView({
   editingId: string | null
   onNodePointerDown: (node: SceneNode, event: ReactPointerEvent<HTMLDivElement>) => void
   onResizeStart: (node: SceneNode, handle: Handle, event: ReactPointerEvent<HTMLButtonElement>) => void
+  onDrill: (node: SceneNode, event: { clientX: number; clientY: number }) => void
   onEditText: (id: string) => void
   onTextChange: (id: string, text: string) => void
   onTextBlur: () => void
 }) {
   const { state } = useEditor()
-  const selected = state.selectedId === node.id
-  const interactive = state.tool === 'select'
+  const selected = state.selectedIds.includes(node.id)
+  const inScope = node.parentId === state.scopeId
+  const interactive = state.tool === 'select' && inScope && !node.locked
 
   return (
     <div
@@ -434,7 +608,12 @@ function SceneNodeView({
         }}
         onDoubleClick={(event) => {
           event.stopPropagation()
-          if (node.type === 'text') onEditText(node.id)
+          if (node.type === 'text' && state.selectedIds.length === 1 && state.selectedIds[0] === node.id) {
+            onEditText(node.id)
+            return
+          }
+          if (node.childIds.length > 0) onDrill(node, event)
+          else if (node.type === 'text') onEditText(node.id)
         }}
         style={{
           position: 'relative',
@@ -506,6 +685,7 @@ function SceneNodeView({
               editingId={editingId}
               onNodePointerDown={onNodePointerDown}
               onResizeStart={onResizeStart}
+              onDrill={onDrill}
               onEditText={onEditText}
               onTextChange={onTextChange}
               onTextBlur={onTextBlur}
@@ -513,7 +693,7 @@ function SceneNodeView({
           )
         })}
       </div>
-      {selected && interactive && (
+      {selected && state.tool === 'select' && (
         <>
           <div
             style={{
@@ -524,30 +704,33 @@ function SceneNodeView({
               pointerEvents: 'none',
             }}
           />
-          {HANDLES.map((handle) => (
-            <button
-              key={handle.id}
-              type="button"
-              aria-label={`Resize ${handle.id}`}
-              onPointerDown={(event) => {
-                event.stopPropagation()
-                event.preventDefault()
-                onResizeStart(node, handle.id, event)
-              }}
-              style={{
-                position: 'absolute',
-                left: handle.left,
-                top: handle.top,
-                width: 8 / zoom,
-                height: 8 / zoom,
-                transform: 'translate(-50%, -50%)',
-                background: '#ffffff',
-                border: `${1 / zoom}px solid #0d99ff`,
-                padding: 0,
-                cursor: handle.cursor,
-              }}
-            />
-          ))}
+          {state.selectedIds.length === 1 &&
+            !node.locked &&
+            interactive &&
+            HANDLES.map((handle) => (
+              <button
+                key={handle.id}
+                type="button"
+                aria-label={`Resize ${handle.id}`}
+                onPointerDown={(event) => {
+                  event.stopPropagation()
+                  event.preventDefault()
+                  onResizeStart(node, handle.id, event)
+                }}
+                style={{
+                  position: 'absolute',
+                  left: handle.left,
+                  top: handle.top,
+                  width: 8 / zoom,
+                  height: 8 / zoom,
+                  transform: 'translate(-50%, -50%)',
+                  background: '#ffffff',
+                  border: `${1 / zoom}px solid #0d99ff`,
+                  padding: 0,
+                  cursor: handle.cursor,
+                }}
+              />
+            ))}
         </>
       )}
     </div>

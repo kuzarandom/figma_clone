@@ -20,6 +20,31 @@ export function isDocument(value: unknown): value is EditorDocument {
   return Object.values(doc.nodes).every(isNode)
 }
 
+export function normalizeDocument(doc: EditorDocument): EditorDocument {
+  const nodes: Record<string, SceneNode> = {}
+  for (const [id, node] of Object.entries(doc.nodes)) {
+    nodes[id] = {
+      ...node,
+      locked: Boolean(node.locked),
+      childIds: node.childIds.filter((childId) => doc.nodes[childId]),
+    }
+  }
+  return {
+    nodes,
+    rootIds: doc.rootIds.filter((id) => nodes[id]),
+  }
+}
+
+export function readDocument(text: string): EditorDocument | null {
+  try {
+    const parsed: unknown = JSON.parse(text)
+    if (!isDocument(parsed)) return null
+    return normalizeDocument(parsed)
+  } catch {
+    return null
+  }
+}
+
 export function loadEditor(): PersistedEditor | null {
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
@@ -28,7 +53,7 @@ export function loadEditor(): PersistedEditor | null {
     if (!isDocument(parsed.document)) return null
     const camera = parsed.camera
     if (!camera || typeof camera.zoom !== 'number') return null
-    return parsed
+    return { document: normalizeDocument(parsed.document), camera }
   } catch {
     return null
   }

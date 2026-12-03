@@ -1,7 +1,17 @@
-import { deleteNode, patchNode, reparentNode } from './document'
+import {
+  alignNodes,
+  copySelection,
+  deleteNode,
+  duplicateNodes,
+  nudgeNodes,
+  pasteClipboard,
+  patchNode,
+  reparentNode,
+  topLevelIds,
+} from './document'
 import { createStarterDocument } from './starter'
 import { loadEditor } from './storage'
-import type { Camera, EditorDocument, NodePatch, Tool } from './types'
+import type { AlignMode, Camera, EditorDocument, NodeClipboard, NodePatch, Tool } from './types'
 
 export const DEFAULT_CAMERA: Camera = { x: 72, y: 56, zoom: 0.72 }
 
@@ -9,25 +19,39 @@ export interface EditorState {
   document: EditorDocument
   camera: Camera
   tool: Tool
-  selectedId: string | null
+  selectedIds: string[]
+  scopeId: string | null
+  clipboard: NodeClipboard | null
+  pasteCount: number
   past: EditorDocument[]
   future: EditorDocument[]
 }
 
 export type EditorAction =
   | { type: 'tool'; tool: Tool }
-  | { type: 'select'; id: string | null }
+  | { type: 'select'; ids: string[] }
+  | { type: 'scope'; id: string | null }
   | { type: 'camera'; camera: Camera }
   | { type: 'patch'; id: string; patch: NodePatch; record?: boolean }
   | { type: 'apply-doc'; document: EditorDocument }
   | { type: 'commit'; before: EditorDocument }
-  | { type: 'delete'; id: string }
+  | { type: 'delete-selected' }
   | { type: 'reorder'; id: string; parentId: string | null; index: number }
+  | { type: 'nudge'; dx: number; dy: number }
+  | { type: 'duplicate' }
+  | { type: 'copy' }
+  | { type: 'paste' }
+  | { type: 'align'; mode: AlignMode }
+  | { type: 'load'; document: EditorDocument }
   | { type: 'undo' }
   | { type: 'redo' }
   | { type: 'reset' }
 
 const HISTORY_LIMIT = 100
+
+function keptSelection(document: EditorDocument, ids: string[]): string[] {
+  return ids.filter((id) => document.nodes[id])
+}
 
 function withHistory(state: EditorState, document: EditorDocument): EditorState {
   if (sameDoc(state.document, document)) return state
@@ -36,7 +60,7 @@ function withHistory(state: EditorState, document: EditorDocument): EditorState 
     document,
     past: [...state.past, state.document].slice(-HISTORY_LIMIT),
     future: [],
-    selectedId: state.selectedId && document.nodes[state.selectedId] ? state.selectedId : null,
+    selectedIds: keptSelection(document, state.selectedIds),
   }
 }
 
@@ -50,7 +74,10 @@ export function createInitialState(): EditorState {
     document: saved?.document ?? createStarterDocument(),
     camera: saved?.camera ?? DEFAULT_CAMERA,
     tool: 'select',
-    selectedId: null,
+    selectedIds: [],
+    scopeId: null,
+    clipboard: null,
+    pasteCount: 0,
     past: [],
     future: [],
   }
@@ -61,7 +88,12 @@ export function editorReducer(state: EditorState, action: EditorAction): EditorS
     case 'tool':
       return { ...state, tool: action.tool }
     case 'select':
-      return { ...state, selectedId: action.id }
+      return { ...state, selectedIds: keptSelection(state.document, action.ids) }
+    case 'scope':
+      return {
+        ...state,
+        scopeId: action.id && state.document.nodes[action.id] ? action.id : null,
+      }
     case 'camera':
       return { ...state, camera: action.camera }
     case 'apply-doc':
@@ -77,16 +109,51 @@ export function editorReducer(state: EditorState, action: EditorAction): EditorS
       const document = patchNode(state.document, action.id, action.patch)
       return action.record ? withHistory(state, document) : { ...state, document }
     }
-    case 'delete': {
-      const document = deleteNode(state.document, action.id)
-      const next = withHistory(state, document)
-      return {
-        ...next,
-        selectedId: next.selectedId && document.nodes[next.selectedId] ? next.selectedId : null,
-      }
+    case 'delete-selected': {
+      let document = state.document
+      for (const id of topLevelIds(state.document, state.selectedIds)) document = deleteNode(document, id)
+      return { ...withHistory(state, document), selectedIds: [] }
     }
     case 'reorder':
       return withHistory(state, reparentNode(state.document, action.id, action.parentId, action.index))
+    case 'nudge':
+      return withHistory(state, nudgeNodes(state.document, state.selectedIds, action.dx, action.dy))
+    case 'duplicate': {
+      const result = duplicateNodes(state.document, state.selectedIds, () => crypto.randomUUID())
+      return { ...withHistory(state, result.document), selectedIds: result.ids }
+    }
+    case 'copy': {
+      const clipboard = copySelection(state.document, state.selectedIds)
+      return clipboard ? { ...state, clipboard, pasteCount: 0 } : state
+    }
+    case 'paste': {
+      if (!state.clipboard) return state
+      const result = pasteClipboard(
+        state.document,
+        state.clipboard,
+        () => crypto.randomUUID(),
+        state.scopeId,
+        (state.pasteCount + 1) * 16,
+      )
+      return {
+        ...withHistory(state, result.document),
+        selectedIds: result.ids,
+        pasteCount: state.pasteCount + 1,
+      }
+    }
+    case 'align':
+      return withHistory(state, alignNodes(state.document, state.selectedIds, action.mode))
+    case 'load':
+      return {
+        ...state,
+        document: action.document,
+        tool: 'select',
+        selectedIds: [],
+        scopeId: null,
+        pasteCount: 0,
+        past: [],
+        future: [],
+      }
     case 'undo': {
       const previous = state.past[state.past.length - 1]
       if (!previous) return state
@@ -95,7 +162,7 @@ export function editorReducer(state: EditorState, action: EditorAction): EditorS
         document: previous,
         past: state.past.slice(0, -1),
         future: [state.document, ...state.future],
-        selectedId: state.selectedId && previous.nodes[state.selectedId] ? state.selectedId : null,
+        selectedIds: keptSelection(previous, state.selectedIds),
       }
     }
     case 'redo': {
@@ -106,7 +173,7 @@ export function editorReducer(state: EditorState, action: EditorAction): EditorS
         document: next,
         past: [...state.past, state.document].slice(-HISTORY_LIMIT),
         future: state.future.slice(1),
-        selectedId: state.selectedId && next.nodes[state.selectedId] ? state.selectedId : null,
+        selectedIds: keptSelection(next, state.selectedIds),
       }
     }
     case 'reset':
@@ -114,7 +181,10 @@ export function editorReducer(state: EditorState, action: EditorAction): EditorS
         document: createStarterDocument(),
         camera: DEFAULT_CAMERA,
         tool: 'select',
-        selectedId: null,
+        selectedIds: [],
+        scopeId: null,
+        clipboard: null,
+        pasteCount: 0,
         past: [],
         future: [],
       }

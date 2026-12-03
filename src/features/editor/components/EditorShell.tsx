@@ -32,9 +32,39 @@ export function EditorShell() {
         dispatch({ type: 'redo' })
         return
       }
-      if ((event.key === 'Backspace' || event.key === 'Delete') && state.selectedId) {
+      if ((event.metaKey || event.ctrlKey) && key === 'd') {
         event.preventDefault()
-        dispatch({ type: 'delete', id: state.selectedId })
+        dispatch({ type: 'duplicate' })
+        return
+      }
+      if ((event.metaKey || event.ctrlKey) && key === 'c') {
+        event.preventDefault()
+        dispatch({ type: 'copy' })
+        return
+      }
+      if ((event.metaKey || event.ctrlKey) && key === 'v') {
+        event.preventDefault()
+        dispatch({ type: 'paste' })
+        return
+      }
+      if ((event.key === 'Backspace' || event.key === 'Delete') && state.selectedIds.length > 0) {
+        event.preventDefault()
+        dispatch({ type: 'delete-selected' })
+        return
+      }
+      if (event.key === 'Escape') {
+        if (state.selectedIds.length > 0) dispatch({ type: 'select', ids: [] })
+        else if (state.scopeId) {
+          dispatch({ type: 'scope', id: state.document.nodes[state.scopeId]?.parentId ?? null })
+        }
+        return
+      }
+      if (event.key.startsWith('Arrow') && state.selectedIds.length > 0) {
+        event.preventDefault()
+        const step = event.shiftKey ? 10 : 1
+        const dx = event.key === 'ArrowLeft' ? -step : event.key === 'ArrowRight' ? step : 0
+        const dy = event.key === 'ArrowUp' ? -step : event.key === 'ArrowDown' ? step : 0
+        if (dx !== 0 || dy !== 0) dispatch({ type: 'nudge', dx, dy })
         return
       }
       if (!event.metaKey && !event.ctrlKey && !event.altKey && TOOL_KEYS[key]) {
@@ -44,7 +74,7 @@ export function EditorShell() {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [dispatch, state.selectedId])
+  }, [dispatch, state.document, state.scopeId, state.selectedIds])
 
   return (
     <main className="flex h-full min-h-0 flex-col bg-[#1e1e1e] text-zinc-100">
