@@ -30,6 +30,8 @@ const char* toString(NodeType type) {
       return "Text";
     case NodeType::Comment:
       return "Comment";
+    case NodeType::Group:
+      return "Group";
   }
   return "Rectangle";
 }

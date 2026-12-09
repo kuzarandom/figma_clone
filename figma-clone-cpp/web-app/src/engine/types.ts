@@ -26,11 +26,14 @@ export interface EngineHandle {
   pointerUp(): void
   hitTest(screenX: number, screenY: number): number
   select(id: number): void
+  removeSelected(): boolean
   updatePosition(id: number, x: number, y: number): boolean
   addRect(): number
   setTool(tool: string): void
   spawn(command: string): number
   loadFig(bytes: string): boolean
+  importFigmaBuffer(bytes: Uint8Array, screenX: number, screenY: number): number
+  importError(): string
   layersJson(): string
   panX(): number
   panY(): number

@@ -20,6 +20,7 @@ class SceneGraph {
   bool setPosition(int id, float x, float y);
   bool setBox(int id, float x, float y, float width, float height);
   bool remove(int id);
+  bool removeSelected();
   void selectOnly(int id);
 
   Vec2 worldOrigin(int id) const;

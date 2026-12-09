@@ -3,7 +3,7 @@ import type { EngineFactory, EngineHandle, LayerInfo } from './types'
 export async function loadEngine(): Promise<EngineHandle> {
   let factory: EngineFactory | undefined
   try {
-    const importer = new Function('return import("/engine.js")') as () => Promise<{
+    const importer = new Function('return import("/engine.js?v=5")') as () => Promise<{
       default?: EngineFactory
     }>
     const module = await importer()
@@ -14,13 +14,14 @@ export async function loadEngine(): Promise<EngineHandle> {
   if (!factory) throw new Error('engine.js ไม่มี default export')
 
   const wasm = await factory({
-    locateFile: (path) => `/${path}`,
+    locateFile: (path) => `/${path}?v=5`,
   })
   if (typeof wasm.CanvasEngine !== 'function') {
     throw new Error('ไม่พบ binding CanvasEngine')
   }
 
   const engine = new wasm.CanvasEngine()
+  ;(window as unknown as { __figmaEngine?: EngineHandle }).__figmaEngine = engine
   const ok = engine.init('#skia-canvas')
   if (!ok) {
     engine.delete()

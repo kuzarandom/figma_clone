@@ -135,6 +135,34 @@ bool SceneGraph::remove(int id) {
   return true;
 }
 
+bool SceneGraph::removeSelected() {
+  std::vector<int> ids;
+  ids.reserve(nodes_.size());
+  for (const auto& entry : nodes_) {
+    if (entry.first != rootId_ && entry.second.selected) ids.push_back(entry.first);
+  }
+  bool removed = false;
+  for (int id : ids) {
+    const SceneNode* node = find(id);
+    if (node == nullptr) continue;
+    bool covered = false;
+    int parent = node->parentId;
+    int guard = 0;
+    while (parent >= 0 && parent != rootId_ && guard++ < 64) {
+      const SceneNode* ancestor = find(parent);
+      if (ancestor == nullptr) break;
+      if (ancestor->selected) {
+        covered = true;
+        break;
+      }
+      parent = ancestor->parentId;
+    }
+    if (covered) continue;
+    if (remove(id)) removed = true;
+  }
+  return removed;
+}
+
 void SceneGraph::selectOnly(int id) {
   for (auto& entry : nodes_) entry.second.selected = false;
   if (id < 0) return;

@@ -64,7 +64,16 @@ export function useCameraInput({ canvasRef, engine, tool, onScene, onView }: Cam
     }
 
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.code !== 'Space' || event.repeat || isTypingTarget(event.target)) return
+      if (isTypingTarget(event.target)) return
+      if (event.key === 'Backspace' || event.key === 'Delete') {
+        event.preventDefault()
+        const current = engineRef.current
+        if (!current?.removeSelected()) return
+        paint()
+        onSceneRef.current()
+        return
+      }
+      if (event.code !== 'Space' || event.repeat) return
       event.preventDefault()
       spaceRef.current = true
       if (!panRef.current) setCursor('grab')

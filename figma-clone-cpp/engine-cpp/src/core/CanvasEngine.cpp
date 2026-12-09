@@ -1,5 +1,6 @@
 #include "core/CanvasEngine.hpp"
 
+#include "io/FigmaImporter.hpp"
 #include "render/SkiaRenderer.hpp"
 
 #include <algorithm>
@@ -51,47 +52,152 @@ void CanvasEngine::render() {
 }
 
 void CanvasEngine::drawNode(int id) {
-  const SceneNode* node = scene_.find(id);
-  if (node == nullptr) return;
-  if (id != scene_.rootId()) {
-    const Vec2 origin = scene_.worldOrigin(id);
-    int kind = 0;
-    bool hairline = false;
-    switch (node->type) {
-      case NodeType::Ellipse:
-      case NodeType::Comment:
-        kind = 1;
-        break;
-      case NodeType::Slice:
-      case NodeType::Vector:
-        kind = 2;
-        break;
-      case NodeType::Polygon:
-        kind = 3;
-        break;
-      case NodeType::Star:
-        kind = 4;
-        break;
-      case NodeType::Text:
-        kind = 5;
-        break;
-      case NodeType::Image:
-        kind = 6;
-        break;
-      case NodeType::Arrow:
-        kind = node->width >= node->height ? 7 : 8;
-        break;
-      case NodeType::Section:
-        hairline = true;
-        break;
-      default:
-        break;
+  struct Aff2 {
+    float m00 = 1.f;
+    float m01 = 0.f;
+    float m02 = 0.f;
+    float m10 = 0.f;
+    float m11 = 1.f;
+    float m12 = 0.f;
+  };
+  const auto concat = [](const Aff2& parent, const Aff2& local) {
+    return Aff2{
+        parent.m00 * local.m00 + parent.m01 * local.m10,
+        parent.m00 * local.m01 + parent.m01 * local.m11,
+        parent.m00 * local.m02 + parent.m01 * local.m12 + parent.m02,
+        parent.m10 * local.m00 + parent.m11 * local.m10,
+        parent.m10 * local.m01 + parent.m11 * local.m11,
+        parent.m10 * local.m02 + parent.m11 * local.m12 + parent.m12,
+    };
+  };
+
+  const auto paint = [&](auto&& self, int nodeId, const Aff2& parent, float parentRadius, float parentW,
+                         float parentH) -> void {
+    const SceneNode* node = scene_.find(nodeId);
+    if (node == nullptr) return;
+    if (nodeId != scene_.rootId() && !node->visible) return;
+
+    Aff2 world = parent;
+    if (nodeId != scene_.rootId()) {
+      const Aff2 local{node->linear.m00, node->linear.m01, node->x,
+                       node->linear.m10, node->linear.m11, node->y};
+      world = concat(parent, local);
+      const Linear2 linear{world.m00, world.m01, world.m10, world.m11};
+      const Vec2 origin{world.m02, world.m12};
+      const bool container = node->type == NodeType::Frame || node->type == NodeType::Group;
+      const bool visibleFill = node->hasFill && node->color.a > 0.001f;
+      const bool visibleStroke =
+          node->hasStroke && node->strokeColor.a > 0.001f && node->strokeWeight > 0.f;
+      const bool hasFillGeo = !node->fillPaths.empty();
+      const bool hasStrokeGeo = !node->strokePaths.empty();
+
+      const auto drawBox = [&](int kind, float radius, bool hairline) {
+        if (node->strokeAlign == 2 && visibleStroke) {
+          const float e = node->strokeWeight;
+          const float ox = origin.x - (linear.m00 + linear.m01) * e;
+          const float oy = origin.y - (linear.m10 + linear.m11) * e;
+          renderer_->drawShape(kind, ox, oy, node->width + e * 2.f, node->height + e * 2.f,
+                               node->strokeColor.r, node->strokeColor.g, node->strokeColor.b,
+                               node->strokeColor.a, false, false, linear.m00, linear.m01, linear.m10,
+                               linear.m11, radius + e);
+        }
+        if (visibleFill || hairline) {
+          renderer_->drawShape(kind, origin.x, origin.y, node->width, node->height, node->color.r,
+                               node->color.g, node->color.b, visibleFill ? node->color.a : 0.f, false,
+                               hairline, linear.m00, linear.m01, linear.m10, linear.m11, radius);
+        }
+        if (node->strokeAlign != 2 && visibleStroke) {
+          const float rim = node->strokeAlign == 0 ? node->strokeWeight : node->strokeWeight * 0.5f;
+          renderer_->drawShape(kind, origin.x, origin.y, node->width, node->height, node->strokeColor.r,
+                               node->strokeColor.g, node->strokeColor.b, node->strokeColor.a, false,
+                               false, linear.m00, linear.m01, linear.m10, linear.m11, radius, rim);
+        }
+      };
+
+      float radius = node->cornerRadius;
+      if (radius <= 0.f && parentRadius > 0.f && std::fabs(node->x) < 0.5f && std::fabs(node->y) < 0.5f &&
+          std::fabs(node->width - parentW) < 1.f && std::fabs(node->height - parentH) < 1.f) {
+        radius = parentRadius;
+      }
+      bool curvedFill = false;
+      for (const SkPath& path : node->fillPaths) {
+        for (const SkPath::Verb& verb : path.verbs()) {
+          if (verb.op == SkPath::Op::Quad || verb.op == SkPath::Op::Cubic) curvedFill = true;
+        }
+      }
+      if (node->type == NodeType::Text) {
+        const std::string& text = node->characters.empty() ? node->name : node->characters;
+        renderer_->drawText(text, node->fontSize > 0.f ? node->fontSize : 16.f, node->width,
+                            node->textAlign, origin, linear, node->color);
+      } else if (container && !visibleFill && !visibleStroke && !hasFillGeo && !hasStrokeGeo) {
+      } else if (node->type == NodeType::Ellipse) {
+        drawBox(1, 0.f, false);
+      } else if ((node->type == NodeType::Rect || node->type == NodeType::Frame) && radius > 0.f &&
+                 !curvedFill) {
+        drawBox(0, radius, false);
+      } else if (hasFillGeo || hasStrokeGeo) {
+        if (hasFillGeo) renderer_->drawPaths(node->fillPaths, origin, linear, false);
+        if (hasStrokeGeo) renderer_->drawPaths(node->strokePaths, origin, linear, true);
+      } else if (!container || visibleFill || visibleStroke) {
+        int kind = 0;
+        bool hairline = false;
+        switch (node->type) {
+          case NodeType::Ellipse:
+          case NodeType::Comment:
+            kind = 1;
+            break;
+          case NodeType::Slice:
+          case NodeType::Vector:
+            kind = 2;
+            break;
+          case NodeType::Polygon:
+            kind = 3;
+            break;
+          case NodeType::Star:
+            kind = 4;
+            break;
+          case NodeType::Image:
+            kind = 6;
+            break;
+          case NodeType::Arrow:
+            kind = node->width >= node->height ? 7 : 8;
+            break;
+          case NodeType::Section:
+            hairline = true;
+            break;
+          case NodeType::Text:
+          case NodeType::Frame:
+          case NodeType::Group:
+          case NodeType::Rect:
+          case NodeType::Line:
+            break;
+        }
+        if (node->type != NodeType::Vector && (kind != 2 || visibleFill || visibleStroke)) {
+          drawBox(kind, radius, hairline);
+        }
+      }
+
+      if (node->selected && node->width > 0.f && node->height > 0.f) {
+        renderer_->drawShape(0, origin.x, origin.y, node->width, node->height, 0.f, 0.f, 0.f, 0.f, true,
+                             false, linear.m00, linear.m01, linear.m10, linear.m11);
+      }
     }
-    renderer_->drawShape(kind, origin.x, origin.y, node->width, node->height, node->color.r,
-                         node->color.g, node->color.b, node->color.a, node->selected, hairline);
-  }
-  const std::vector<int> kids = node->children;
-  for (int child : kids) drawNode(child);
+
+    const bool clip = nodeId != scene_.rootId() && node->clipsContent && node->width > 0.f &&
+                      node->height > 0.f;
+    if (clip) {
+      renderer_->pushClip(world.m02, world.m12, node->width, node->height, world.m00, world.m01,
+                          world.m10, world.m11);
+    }
+    const float passRadius = nodeId == scene_.rootId() ? 0.f : node->cornerRadius;
+    const float passW = nodeId == scene_.rootId() ? 0.f : node->width;
+    const float passH = nodeId == scene_.rootId() ? 0.f : node->height;
+    const std::vector<int> kids = node->children;
+    for (int child : kids) self(self, child, world, passRadius, passW, passH);
+    if (clip) renderer_->popClip();
+  };
+
+  paint(paint, id, Aff2{}, 0.f, 0.f, 0.f);
 }
 
 void CanvasEngine::cancelCreate() {
@@ -152,7 +258,7 @@ int CanvasEngine::commitShape(const std::string& tool, float x, float y, float w
   else if (tool == "star") spec = {"Star", NodeType::Star, {0.85f, 0.85f, 0.85f, 1.f}};
   else if (tool == "image") spec = {"Image", NodeType::Image, {0.78f, 0.80f, 0.84f, 1.f}};
   else if (tool == "pen" || tool == "pencil") spec = {"Vector", NodeType::Vector, {1.f, 1.f, 1.f, 1.f}};
-  else if (tool == "text") spec = {"Text", NodeType::Text, {0.12f, 0.12f, 0.12f, 1.f}};
+  else if (tool == "text") spec = {"Text", NodeType::Text, {0.93f, 0.93f, 0.93f, 1.f}};
   else if (tool == "comment") spec = {"Comment", NodeType::Comment, {0.961f, 0.706f, 0.0f, 1.f}};
   else if (tool == "annotation") spec = {"Annotation", NodeType::Comment, {0.592f, 0.278f, 1.f, 1.f}};
   else if (tool == "measurement") spec = {"Measurement", NodeType::Line, {0.051f, 0.600f, 1.f, 1.f}};
@@ -318,6 +424,21 @@ int CanvasEngine::hitTest(float screenX, float screenY) const {
 
 void CanvasEngine::select(int id) { scene_.selectOnly(id); }
 
+bool CanvasEngine::removeSelected() {
+  const bool removed = scene_.removeSelected();
+  if (!removed) return false;
+  if (previewId_ >= 0 && scene_.find(previewId_) == nullptr) {
+    previewId_ = -1;
+    creating_ = false;
+  }
+  if (dragId_ >= 0 && scene_.find(dragId_) == nullptr) {
+    dragId_ = -1;
+    dragging_ = false;
+    scaling_ = false;
+  }
+  return true;
+}
+
 bool CanvasEngine::updatePosition(int id, float x, float y) {
   return scene_.setPosition(id, x, y);
 }
@@ -338,7 +459,67 @@ int CanvasEngine::addRect() {
   return id;
 }
 
-bool CanvasEngine::loadFig(const std::string& bytes) { return parser_.loadFig(bytes, scene_); }
+bool CanvasEngine::loadFig(const std::string& bytes) {
+  FigmaImporter importer;
+  const auto* data = reinterpret_cast<const uint8_t*>(bytes.data());
+  const ImportBatch batch = importer.importBytes(data, bytes.size(), scene_);
+  return placeImport(batch.added, batch.roots, batch.error, -1.f, -1.f) > 0;
+}
+
+int CanvasEngine::importFigmaBuffer(const emscripten::val& bytes, float screenX, float screenY) {
+  FigmaImporter importer;
+  const ImportBatch batch = importer.importBuffer(bytes, scene_);
+  return placeImport(batch.added, batch.roots, batch.error, screenX, screenY);
+}
+
+int CanvasEngine::placeImport(int added, std::vector<int> roots, std::string error, float screenX,
+                              float screenY) {
+  importError_ = std::move(error);
+  if (!importError_.empty() || roots.empty() || added <= 0) {
+    if (importError_.empty()) importError_ = "ไม่พบเลเยอร์ในคลิปบอร์ด";
+    return -1;
+  }
+  float minX = 0.f;
+  float minY = 0.f;
+  float maxX = 0.f;
+  float maxY = 0.f;
+  bool any = false;
+  for (int id : roots) {
+    const SceneNode* node = scene_.find(id);
+    if (node == nullptr) continue;
+    const float x1 = node->x + std::max(node->width, 1.f);
+    const float y1 = node->y + std::max(node->height, 1.f);
+    if (!any) {
+      minX = node->x;
+      minY = node->y;
+      maxX = x1;
+      maxY = y1;
+      any = true;
+    } else {
+      minX = std::min(minX, node->x);
+      minY = std::min(minY, node->y);
+      maxX = std::max(maxX, x1);
+      maxY = std::max(maxY, y1);
+    }
+  }
+  const Vec2 anchor = screenX < 0.f || screenY < 0.f
+                          ? screenToWorld(static_cast<float>(cssWidth_) * 0.5f,
+                                          static_cast<float>(cssHeight_) * 0.5f)
+                          : screenToWorld(screenX, screenY);
+  if (any) {
+    const float dx = anchor.x - (minX + maxX) * 0.5f;
+    const float dy = anchor.y - (minY + maxY) * 0.5f;
+    for (int id : roots) {
+      SceneNode* node = scene_.find(id);
+      if (node == nullptr) continue;
+      node->x += dx;
+      node->y += dy;
+    }
+  }
+  scene_.selectOnly(roots.front());
+  if (ready_) render();
+  return added;
+}
 
 std::string CanvasEngine::layersJson() const { return scene_.layersJson(); }
 

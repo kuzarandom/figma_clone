@@ -65,6 +65,7 @@ export function useEngine(canvasRef: RefObject<HTMLCanvasElement | null>): Engin
           return
         }
         engineRef.current = engine
+        ;(window as unknown as { __figmaEngine?: EngineHandle }).__figmaEngine = engine
         setStatus('ready')
         setError(null)
         setLayers(readLayers(engine))
