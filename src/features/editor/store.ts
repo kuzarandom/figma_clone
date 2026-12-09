@@ -41,6 +41,7 @@ export type EditorAction =
   | { type: 'duplicate' }
   | { type: 'copy' }
   | { type: 'paste' }
+  | { type: 'paste-external'; clipboard: NodeClipboard }
   | { type: 'align'; mode: AlignMode }
   | { type: 'load'; document: EditorDocument }
   | { type: 'undo' }
@@ -139,6 +140,23 @@ export function editorReducer(state: EditorState, action: EditorAction): EditorS
         ...withHistory(state, result.document),
         selectedIds: result.ids,
         pasteCount: state.pasteCount + 1,
+      }
+    }
+    case 'paste-external': {
+      const result = pasteClipboard(
+        state.document,
+        action.clipboard,
+        () => crypto.randomUUID(),
+        state.scopeId,
+        0,
+        false,
+      )
+      if (result.ids.length === 0) return state
+      return {
+        ...withHistory(state, result.document),
+        selectedIds: result.ids,
+        pasteCount: 0,
+        tool: 'select',
       }
     }
     case 'align':

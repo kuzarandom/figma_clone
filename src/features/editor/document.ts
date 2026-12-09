@@ -62,6 +62,11 @@ export function makeNode(
     fontSize: fields.fontSize ?? (type === 'text' ? 16 : 16),
     fontWeight: fields.fontWeight ?? 400,
     textAlign: fields.textAlign ?? 'left',
+    textAutoResize: fields.textAutoResize,
+    lineHeight: fields.lineHeight ?? 'normal',
+    fontFamily: fields.fontFamily,
+    clip: fields.clip,
+    vectorPath: fields.vectorPath,
   }
 }
 
@@ -267,6 +272,7 @@ export function pasteClipboard(
   createId: () => string,
   fallbackParent: string | null,
   offset: number,
+  rename = true,
 ): { document: EditorDocument; ids: string[] } {
   let next = doc
   const created: string[] = []
@@ -280,7 +286,7 @@ export function pasteClipboard(
       ...root,
       x: original.x + offset,
       y: original.y + offset,
-      name: nextName(next, original.type),
+      name: rename ? nextName(next, original.type) : root.name,
     }
     next = insertTree(next, cloned, parentId, null)
     created.push(cloned.rootId)

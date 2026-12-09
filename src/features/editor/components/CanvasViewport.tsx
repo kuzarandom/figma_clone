@@ -577,15 +577,15 @@ function SceneNodeView({
         position: 'absolute',
         left: node.x,
         top: node.y,
-        width: node.width,
-        height: node.height,
+        width: node.textAutoResize === 'WIDTH_AND_HEIGHT' ? 'max-content' : node.width,
+        height: node.textAutoResize === 'WIDTH_AND_HEIGHT' ? 'max-content' : node.height,
         transform: `rotate(${node.rotation}deg)`,
         transformOrigin: 'center center',
         opacity: node.opacity,
         pointerEvents: interactive ? 'auto' : 'none',
       }}
     >
-      {node.type === 'frame' && (
+      {node.type === 'frame' && selected && (
         <div
           style={{
             position: 'absolute',
@@ -593,7 +593,7 @@ function SceneNodeView({
             left: 0,
             fontSize: 11 / zoom,
             lineHeight: 1,
-            color: selected ? '#0d99ff' : '#a1a1aa',
+            color: '#0d99ff',
             whiteSpace: 'nowrap',
             pointerEvents: 'none',
           }}
@@ -619,29 +619,51 @@ function SceneNodeView({
           position: 'relative',
           width: '100%',
           height: '100%',
-          overflow: node.type === 'frame' ? 'hidden' : 'visible',
-          background: node.type === 'text' ? 'transparent' : node.fill,
+          overflow: node.type === 'frame' && node.clip !== false ? 'hidden' : 'visible',
+          background: node.vectorPath || node.type === 'text' ? 'transparent' : node.fill,
           borderRadius: node.type === 'ellipse' ? '50%' : node.cornerRadius,
           boxShadow:
-            node.strokeWidth > 0 && node.stroke !== 'transparent'
+            !node.vectorPath && node.strokeWidth > 0 && node.stroke !== 'transparent'
               ? `inset 0 0 0 ${node.strokeWidth}px ${node.stroke}`
               : undefined,
           cursor: interactive ? 'move' : 'crosshair',
         }}
       >
+        {node.vectorPath && (
+          <svg
+            viewBox={`0 0 ${node.width} ${node.height}`}
+            width="100%"
+            height="100%"
+            style={{ display: 'block', overflow: 'visible' }}
+          >
+            <g transform={node.vectorPath.transform}>
+              {node.vectorPath.fills.map((path, index) => (
+                <path key={`fill-${index}`} d={path.d} fill={path.fill ?? node.fill} fillRule={path.fillRule} />
+              ))}
+              {node.vectorPath.strokes.map((path, index) => (
+                <path
+                  key={`stroke-${index}`}
+                  d={path.d}
+                  fill={path.fill ?? (node.stroke === 'transparent' ? 'none' : node.stroke)}
+                  fillRule={path.fillRule}
+                />
+              ))}
+            </g>
+          </svg>
+        )}
         {node.type === 'text' && editingId !== node.id && (
           <div
             style={{
-              width: '100%',
-              height: '100%',
-              padding: 4,
-              overflow: 'hidden',
+              width: node.textAutoResize === 'WIDTH_AND_HEIGHT' ? 'max-content' : '100%',
+              height: node.textAutoResize === 'WIDTH_AND_HEIGHT' ? 'max-content' : '100%',
+              overflow: 'visible',
               color: node.fill,
+              fontFamily: node.fontFamily,
               fontSize: node.fontSize,
               fontWeight: node.fontWeight,
               textAlign: node.textAlign,
-              lineHeight: 1.3,
-              whiteSpace: 'pre-wrap',
+              lineHeight: node.lineHeight,
+              whiteSpace: node.textAutoResize === 'WIDTH_AND_HEIGHT' ? 'nowrap' : 'pre-wrap',
             }}
           >
             {node.text}

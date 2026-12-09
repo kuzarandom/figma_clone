@@ -30,6 +30,15 @@ export interface SceneNode {
   fontSize: number
   fontWeight: FontWeight
   textAlign: TextAlign
+  textAutoResize?: string
+  lineHeight: number | 'normal'
+  fontFamily?: string
+  clip?: boolean
+  vectorPath?: {
+    fills: { d: string; fillRule: 'nonzero' | 'evenodd'; fill?: string }[]
+    strokes: { d: string; fillRule: 'nonzero' | 'evenodd'; fill?: string }[]
+    transform?: string
+  }
 }
 
 export interface EditorDocument {
